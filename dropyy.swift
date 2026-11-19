@@ -48,7 +48,9 @@ func styleMenu(_ menu:NSMenu) {
   ("复制到","folder.badge.plus"),("复制","doc.on.doc"),("移除","minus.circle"),
   ("清空","tray"),("设置","gearshape"),("窗口设置","slider.horizontal.3"),("始终置顶","pin"),
   ("所有桌面","rectangle.on.rectangle"),("窗口不透明度","circle.lefthalf.filled"),
-  ("恢复默认","arrow.counterclockwise"),("隐藏","eye.slash"),("退出","power")]
+  ("恢复默认","arrow.counterclockwise"),("隐藏","eye.slash"),("退出","power"),
+  ("全部","line.3.horizontal.decrease.circle"),("图片","photo"),("视频","film"),("音频","music.note"),("文档","doc.text"),("其他","square.dashed"),
+  ("今天","sun.max"),("最近","calendar"),("移到废纸篓","trash")]
  for entry in menu.items where !entry.isSeparatorItem {
   if entry.image == nil, let name = symbols.first(where:{entry.title.hasPrefix($0.0)})?.1 {
    let image = NSImage(systemSymbolName:name,accessibilityDescription:entry.title)?.withSymbolConfiguration(.init(pointSize:14,weight:.regular))
@@ -112,10 +114,11 @@ final class RoundedGlass: NSVisualEffectView {
  }
 }
 final class ShelfWindow: NSPanel { override var canBecomeKey: Bool { true }; override var canBecomeMain: Bool { true } }
-final class ShelfView: NSView, NSDraggingSource, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+final class ShelfView: NSView, NSDraggingSource, QLPreviewPanelDataSource, QLPreviewPanelDelegate, NSTextFieldDelegate {
  var recentMode = false
  var manualFiles:[URL] = []
  var recentFiles:[URL] = []
+ var recentDates:[URL:Date] = [:]
  var recentTimer:Timer?
  var scanning = false
  var observedRecent:[URL:String] = [:]
@@ -135,7 +138,8 @@ final class ShelfView: NSView, NSDraggingSource, QLPreviewPanelDataSource, QLPre
    let keys:Set<URLResourceKey> = [.isRegularFileKey,.creationDateKey,.contentModificationDateKey,.fileSizeKey]
    var found:[URL:Date] = [:]
    var observations:[URL:String] = [:]
-   let cutoff = Date().addingTimeInterval(-7*86400)
+   let cutoff = ShelfView.rangeCutoff(days:7)
+   let firstPass = previous.isEmpty
    for root in roots {
     guard let iterator = FileManager.default.enumerator(at:URL(fileURLWithPath:root),includingPropertiesForKeys:Array(keys),options:[.skipsHiddenFiles,.skipsPackageDescendants]) else { continue }
     var examined = 0
@@ -146,18 +150,27 @@ final class ShelfView: NSView, NSDraggingSource, QLPreviewPanelDataSource, QLPre
      let date = max(values.creationDate ?? .distantPast,values.contentModificationDate ?? .distantPast)
      let signature = "\(values.fileSize ?? 0):\(values.contentModificationDate?.timeIntervalSince1970 ?? 0)"
      observations[url] = signature
-     if date >= cutoff && previous[url] == signature { found[url] = date }
+     if Self.includeRecent(date:date,cutoff:cutoff,previousSignature:previous[url],signature:signature,firstPass:firstPass) { found[url] = date }
     }
    }
    let latestObservations = observations
-   let files = found.sorted { $0.value > $1.value }.prefix(200).map { $0.key }
+   let ranked = found.sorted { $0.value > $1.value }.prefix(200)
+   let files = ranked.map { $0.key }
+   let dates = Dictionary(uniqueKeysWithValues: ranked.map { ($0.key,$0.value) })
    DispatchQueue.main.async {
     guard let self = self else { return }; self.scanning = false; self.observedRecent = latestObservations
     self.recentFiles = files
-    if self.recentMode && self.urls != files {
-     self.urls = files; self.toolTip = files.map { $0.lastPathComponent }.joined(separator:"\n"); self.selectedURLs.formIntersection(files)
+    self.recentDates = dates
+    if self.recentMode {
+     let shown = self.shownRecentFiles()
+     if self.urls != shown {
+      self.urls = shown
+      self.toolTip = shown.map { $0.lastPathComponent }.joined(separator:"\n")
+      self.selectedURLs.formIntersection(shown)
+      if let focus = self.focusedIndex, !shown.indices.contains(focus) { self.focusedIndex = nil; self.selectionAnchor = nil }
+      self.needsLayout = true; self.needsDisplay = true
+     }
      self.previews = self.previews.filter { files.contains($0.key) }
-     self.needsLayout = true; self.needsDisplay = true
     }
    }
   }
@@ -300,6 +313,7 @@ final class ShelfView: NSView, NSDraggingSource, QLPreviewPanelDataSource, QLPre
   item("复制文件名",#selector(copyNames),enabled:has)
   item("复制到文件夹…",#selector(copyToFolder),enabled:has)
   menu.addItem(.separator())
+  item("移到废纸篓",#selector(trashSelected),enabled:recentMode && !selectedURLs.isEmpty)
   item("移除所选",#selector(removeSelected),enabled:!selectedURLs.isEmpty && !recentMode)
   item("清空暂存架",#selector(clearItems),enabled:!urls.isEmpty && !recentMode)
   menu.items.filter { $0.title.hasPrefix("移除") || $0.title.hasPrefix("清空") }.forEach { $0.toolTip = "仅移除暂存引用，不删除原文件" }
@@ -319,7 +333,7 @@ final class ShelfView: NSView, NSDraggingSource, QLPreviewPanelDataSource, QLPre
    if selectedURLs.contains(urls[index]) { selectedURLs.remove(urls[index]) } else { selectedURLs.insert(urls[index]) }
    selectionAnchor = index
   } else { selectedURLs = [urls[index]]; selectionAnchor = index }
-  focusedIndex = index; needsDisplay = true
+  focusedIndex = index; revealIndex(index); needsDisplay = true
  }
  override func performKeyEquivalent(with event:NSEvent)->Bool {
   if event.modifierFlags.contains(.command) {
@@ -329,11 +343,14 @@ final class ShelfView: NSView, NSDraggingSource, QLPreviewPanelDataSource, QLPre
   if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "a", expanded {
    selectedURLs = Set(urls); selectionAnchor = 0; focusedIndex = 0; needsDisplay = true; return true
   }
+  if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "f", recentMode {
+   window?.makeFirstResponder(searchField); return true
+  }
   return super.performKeyEquivalent(with:event)
  }
  override func keyDown(with event:NSEvent) {
   if event.keyCode == 49 { if !event.isARepeat { showQuickPreview() }; return }
-  if event.keyCode == 51 || event.keyCode == 117 { removeSelected(); return }
+  if event.keyCode == 51 || event.keyCode == 117 { if recentMode { trashSelected() } else { removeSelected() }; return }
   if event.keyCode == 53 { selectedURLs.removeAll(); needsDisplay = true; return }
   if [123,124,125,126].contains(event.keyCode), !urls.isEmpty {
    let current = focusedIndex ?? urls.firstIndex(where: { selectedURLs.contains($0) }) ?? 0
@@ -343,23 +360,218 @@ final class ShelfView: NSView, NSDraggingSource, QLPreviewPanelDataSource, QLPre
   super.keyDown(with:event)
  }
  var listMode = UserDefaults.standard.bool(forKey:"ExpandedListMode")
- var listRowHeight:CGFloat { min(56,(bounds.height-108)/CGFloat(max(1,urls.count))) }
- var viewSwitchRect:NSRect { NSRect(x:bounds.width-88,y:bounds.height-42,width:72,height:30) }
+ static let listMinRow:CGFloat = 52
+ static let listMaxRow:CGFloat = 64
+ var listVisibleCount:Int {
+  let available = max(1,bounds.height-Self.chromeTop-Self.chromeBottom)
+  return min(max(1,urls.count),max(1,Int(available/Self.listMinRow)))
+ }
+ var listRowHeight:CGFloat {
+  let available = max(1,bounds.height-Self.chromeTop-Self.chromeBottom)
+  return min(Self.listMaxRow,available/CGFloat(listVisibleCount))
+ }
+ var listScroll:CGFloat = 0
+ var viewSwitchRect:NSRect { NSRect(x:bounds.width-96,y:bounds.height-50,width:72,height:32) }
  var footerHover = false
  var footerTracking:NSTrackingArea?
+ static let typeFilters = [("all","全部"),("image","图片"),("video","视频"),("audio","音频"),("document","文档"),("other","其他")]
+ static let typeFilterKey = "RecentTypeFilter"
+ static let rangeKey = "RecentRangeDays"
+ var typeFilterMemory:String?
+ var rangeMemory:Int?
+ var searchQuery = ""
+ var searchField:NSTextField?
+ var moveTracking:NSTrackingArea?
+ var typeFilter:String {
+  let stored = typeFilterMemory ?? UserDefaults.standard.string(forKey:Self.typeFilterKey) ?? "all"
+  return Self.typeFilters.contains { $0.0 == stored } ? stored : "all"
+ }
+ var rangeDays:Int {
+  let stored = rangeMemory ?? UserDefaults.standard.object(forKey:Self.rangeKey) as? Int ?? 7
+  return [1,3,7].contains(stored) ? stored : 7
+ }
+ var filterTitle:String { Self.typeFilters.first { $0.0 == typeFilter }?.1 ?? "全部" }
+ var rangeTitle:String { rangeDays == 1 ? "今天" : "最近 \(rangeDays) 天" }
+ static func rangeCutoff(days:Int,now:Date = Date())->Date {
+  let calendar = Calendar.current
+  let start = calendar.startOfDay(for:now)
+  return calendar.date(byAdding:.day,value:-(max(1,days)-1),to:start) ?? start
+ }
+ static func includeRecent(date:Date,cutoff:Date,previousSignature:String?,signature:String,firstPass:Bool)->Bool {
+  guard date >= cutoff else { return false }
+  return firstPass || previousSignature == signature
+ }
+ static func fileKind(_ url:URL)->String {
+  let ext = url.pathExtension.lowercased()
+  if let type = UTType(filenameExtension:ext) {
+   if type.conforms(to:.image) { return "image" }
+   if type.conforms(to:.movie) || type.conforms(to:.video) { return "video" }
+   if type.conforms(to:.audio) { return "audio" }
+   if type.conforms(to:.pdf) || type.conforms(to:.text) || type.conforms(to:.spreadsheet) || type.conforms(to:.presentation) { return "document" }
+  }
+  if ["heic","heif","webp","gif","jpg","jpeg","png","tif","tiff","bmp","avif"].contains(ext) { return "image" }
+  if ["mp4","mov","m4v","mkv","avi","webm"].contains(ext) { return "video" }
+  if ["mp3","m4a","aac","wav","flac","aiff"].contains(ext) { return "audio" }
+  if ["pdf","doc","docx","xls","xlsx","ppt","pptx","txt","rtf","md","csv","pages","numbers","key","epub"].contains(ext) { return "document" }
+  return "other"
+ }
+ func rangedRecentFiles()->[URL] {
+  let cutoff = Self.rangeCutoff(days:rangeDays)
+  return recentFiles.filter { url in
+   guard let date = recentDates[url] else { return true }
+   return date >= cutoff
+  }
+ }
+ func shownRecentFiles()->[URL] {
+  let query = searchQuery.trimmingCharacters(in:.whitespacesAndNewlines)
+  return rangedRecentFiles().filter { url in
+   if typeFilter != "all" && Self.fileKind(url) != typeFilter { return false }
+   if !query.isEmpty && !url.lastPathComponent.localizedStandardContains(query) { return false }
+   return true
+  }
+ }
+ func applyRecentView() {
+  guard recentMode else { needsDisplay = true; return }
+  let shown = shownRecentFiles()
+  urls = shown
+  selectedURLs.formIntersection(shown)
+  if let focus = focusedIndex, !shown.indices.contains(focus) { focusedIndex = nil; selectionAnchor = nil }
+  gridScroll = 0; listScroll = 0
+  needsLayout = true; needsDisplay = true
+ }
+ func setTypeFilter(_ id:String,persist:Bool = true) {
+  let value = Self.typeFilters.contains { $0.0 == id } ? id : "all"
+  typeFilterMemory = value
+  if persist { UserDefaults.standard.set(value,forKey:Self.typeFilterKey) }
+  applyRecentView()
+ }
+ func setRange(_ days:Int,persist:Bool = true) {
+  let value = [1,3,7].contains(days) ? days : 7
+  rangeMemory = value
+  if persist { UserDefaults.standard.set(value,forKey:Self.rangeKey) }
+  applyRecentView()
+ }
+ func updateSearch(_ text:String) {
+  let query = text.trimmingCharacters(in:.whitespacesAndNewlines)
+  guard query != searchQuery else { return }
+  searchQuery = query
+  applyRecentView()
+ }
+ func controlTextDidChange(_ obj:Notification) { updateSearch((obj.object as? NSTextField)?.stringValue ?? "") }
+ func controlTextDidBeginEditing(_ obj:Notification) { needsDisplay = true }
+ func controlTextDidEndEditing(_ obj:Notification) { needsDisplay = true }
+ func control(_ control:NSControl,textView:NSTextView,doCommandBy commandSelector:Selector)->Bool {
+  guard control === searchField, commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
+  if searchQuery.isEmpty { window?.makeFirstResponder(self) }
+  else { searchField?.stringValue = ""; updateSearch("") }
+  needsDisplay = true
+  return true
+ }
+ @objc func chooseRange(_ sender:NSMenuItem) { setRange(sender.representedObject as? Int ?? 7) }
+ func showRangeMenu() {
+  let menu = NSMenu(); menu.autoenablesItems = false
+  for days in [1,3,7] {
+   let title = days == 1 ? "今天" : "最近 \(days) 天"
+   let entry = menu.addItem(withTitle:title,action:#selector(chooseRange(_:)),keyEquivalent:"")
+   entry.target = self; entry.representedObject = days; entry.state = rangeDays == days ? .on : .off
+  }
+  styleMenu(menu)
+  menu.popUp(positioning:nil,at:NSPoint(x:footerRect.minX,y:footerRect.maxY),in:self)
+ }
+ @objc func trashSelected() {
+  guard recentMode else { return }
+  let files = urls.filter { selectedURLs.contains($0) }
+  guard !files.isEmpty else { return }
+  let alert = NSAlert()
+  alert.alertStyle = .warning
+  alert.messageText = files.count == 1 ? "要将「\(files[0].lastPathComponent)」移到废纸篓吗？" : "要将 \(files.count) 个文件移到废纸篓吗？"
+  alert.informativeText = "文件会离开原来的文件夹，进到废纸篓，之后还可以找回。"
+  alert.addButton(withTitle:"移到废纸篓"); alert.addButton(withTitle:"取消")
+  guard alert.runModal() == .alertFirstButtonReturn else { return }
+  var removed:[URL] = []
+  var failures:[String] = []
+  for url in files {
+   do { try FileManager.default.trashItem(at:url,resultingItemURL:nil); removed.append(url) }
+   catch { failures.append(url.lastPathComponent+": "+error.localizedDescription) }
+  }
+  let gone = Set(removed)
+  recentFiles.removeAll { gone.contains($0) }
+  for url in removed { recentDates.removeValue(forKey:url); previews.removeValue(forKey:url); observedRecent.removeValue(forKey:url) }
+  selectedURLs.subtract(gone)
+  applyRecentView()
+  if !failures.isEmpty { showError(NSError(domain:"dropyy",code:2,userInfo:[NSLocalizedDescriptionKey:failures.joined(separator:"\n")])) }
+ }
+ @objc func chooseTypeFilter(_ sender:NSMenuItem) { setTypeFilter(sender.representedObject as? String ?? "all") }
+ func showTypeFilterMenu() {
+  let menu = NSMenu(); menu.autoenablesItems = false
+  let pool = rangedRecentFiles()
+  for (id,title) in Self.typeFilters {
+   let count = id == "all" ? pool.count : pool.filter { Self.fileKind($0) == id }.count
+   let entry = menu.addItem(withTitle:"\(title)  \(count)",action:#selector(chooseTypeFilter(_:)),keyEquivalent:"")
+   entry.target = self; entry.representedObject = id; entry.state = typeFilter == id ? .on : .off
+  }
+  styleMenu(menu)
+  menu.popUp(positioning:nil,at:NSPoint(x:filterButtonRect.minX,y:filterButtonRect.minY),in:self)
+ }
+ var filterButtonRect:NSRect {
+  guard recentMode, expanded else { return .zero }
+  let width = (filterTitle as NSString).size(withAttributes:[.font:NSFont.systemFont(ofSize:12,weight:.medium)]).width+40
+  return NSRect(x:viewSwitchRect.minX-16-width,y:bounds.height-48,width:width,height:28)
+ }
+ var searchFieldRect:NSRect {
+  guard recentMode, expanded else { return .zero }
+  let right = sizeSliderRect.width > 0 ? sizeSliderRect.minX-12 : ((filterButtonRect.width > 0 ? filterButtonRect.minX : viewSwitchRect.minX)-16)
+  if right-142 >= 72 {
+   return NSRect(x:142,y:bounds.height-48,width:min(168,right-142),height:28)
+  }
+  let fallback = right-58
+  guard fallback >= 64 else { return .zero }
+  return NSRect(x:58,y:bounds.height-48,width:min(168,fallback),height:28)
+ }
+ var searchEditorRect:NSRect {
+  let outer = searchFieldRect
+  guard outer.width > 0 else { return .zero }
+  let clear:CGFloat = searchQuery.isEmpty ? 14 : 28
+  let font = NSFont.systemFont(ofSize:13)
+  let line = ceil(font.ascender-font.descender)
+  return NSRect(x:outer.minX+30,y:outer.midY-line/2-1,width:max(24,outer.width-30-clear),height:line)
+ }
+ var searchClearRect:NSRect {
+  let outer = searchFieldRect
+  guard outer.width > 0, !searchQuery.isEmpty else { return .zero }
+  return NSRect(x:outer.maxX-22,y:outer.midY-7,width:14,height:14)
+ }
+ var searchFocused:Bool {
+  guard let field = searchField else { return false }
+  return window?.firstResponder === field || window?.firstResponder === field.currentEditor()
+ }
  var footerCaption:String {
-  recentMode ? "最近 7 天 · 自动更新" : expanded ? "返回叠放" : (urls.count > 1 ? "\(urls.count) 项" : (urls.first?.lastPathComponent ?? ""))
+  if recentMode { return typeFilter == "all" ? "\(rangeTitle) · 自动更新" : "\(filterTitle) · \(rangeTitle)" }
+  return expanded ? "返回叠放" : (urls.count > 1 ? "\(urls.count) 项" : (urls.first?.lastPathComponent ?? ""))
  }
  var footerRect:NSRect {
   let measured = (footerCaption as NSString).size(withAttributes:[.font:NSFont.systemFont(ofSize:12,weight:.medium)]).width
   let width = min(bounds.width-58,max(68,measured+40))
-  return NSRect(x:(bounds.width-width)/2,y:12,width:width,height:28)
+  return NSRect(x:(bounds.width-width)/2,y:18,width:width,height:30)
  }
  override func updateTrackingAreas() {
   super.updateTrackingAreas()
   if let old = footerTracking { removeTrackingArea(old) }
   let area = NSTrackingArea(rect:footerRect,options:[.mouseEnteredAndExited,.activeAlways],owner:self,userInfo:nil)
   addTrackingArea(area); footerTracking = area
+  if let old = moveTracking { removeTrackingArea(old) }
+  let move = NSTrackingArea(rect:bounds,options:[.mouseMoved,.activeAlways,.inVisibleRect],owner:self,userInfo:nil)
+  addTrackingArea(move); moveTracking = move
+ }
+ override func mouseMoved(with event:NSEvent) {
+  let point = convert(event.locationInWindow,from:nil)
+  var name:String?
+  if let index = gridIndex(at:point) { name = urls[index].lastPathComponent }
+  else if expanded && listMode && point.y >= gridViewport.minY && point.y < gridViewport.maxY {
+   let index = Int((gridViewport.maxY-point.y+listScroll)/listRowHeight)
+   if urls.indices.contains(index) { name = urls[index].lastPathComponent }
+  }
+  if toolTip != name { toolTip = name }
  }
  override func mouseEntered(with event:NSEvent) { footerHover = true; needsDisplay = true }
  override func mouseExited(with event:NSEvent) { footerHover = false; needsDisplay = true }
@@ -401,16 +613,125 @@ final class ShelfView: NSView, NSDraggingSource, QLPreviewPanelDataSource, QLPre
  var previews: [URL:NSImage] = [:]
  var loading: Set<URL> = []
  var unavailable: Set<URL> = []
- var gridColumns:Int {
-  let n = max(1,urls.count)
-  let w = max(1,bounds.width-36), h = max(1,bounds.height-108)
-  return (1...n).max { a,b in
-   let ar = CGFloat((n+a-1)/a), br = CGFloat((n+b-1)/b)
-   return min(w/CGFloat(a),h/ar) < min(w/CGFloat(b),h/br)
-  } ?? 1
+ // Chosen thumbnail size stays fixed while the window changes how many fit.
+ static let thumbnailMin:CGFloat = 64
+ static let thumbnailMax:CGFloat = 160
+ static let thumbnailDefault:CGFloat = 96
+ static let thumbnailSizeKey = "ThumbnailSize"
+ static let gridGap:CGFloat = 18
+ static let gridCaption:CGFloat = 24
+ static let chromeTop:CGFloat = 82
+ static let chromeBottom:CGFloat = 68
+ var thumbnailSizeMemory:CGFloat?
+ var thumbnailSize:CGFloat { thumbnailSizeMemory ?? Self.loadThumbnailSize() }
+ static func loadThumbnailSize()->CGFloat {
+  guard let stored = UserDefaults.standard.object(forKey:thumbnailSizeKey) as? Double else { return thumbnailDefault }
+  return min(thumbnailMax,max(thumbnailMin,CGFloat(stored)))
  }
- var gridRows:Int { max(1,(urls.count+gridColumns-1)/gridColumns) }
- var gridCellHeight:CGFloat { (bounds.height-108)/CGFloat(gridRows) }
+ func setThumbnailSize(_ size:CGFloat,persist:Bool = true) {
+  let clamped = min(Self.thumbnailMax,max(Self.thumbnailMin,size.rounded()))
+  thumbnailSizeMemory = clamped
+  if persist { UserDefaults.standard.set(Double(clamped),forKey:Self.thumbnailSizeKey) }
+  clampScroll(); needsDisplay = true
+ }
+ var gridScroll:CGFloat = 0
+ var gridViewport:NSRect { NSRect(x:28,y:Self.chromeBottom,width:max(1,bounds.width-56),height:max(1,bounds.height-Self.chromeTop-Self.chromeBottom)) }
+ var gridPitchX:CGFloat { thumbnailSize+Self.gridGap }
+ var gridPitchY:CGFloat { thumbnailSize+Self.gridCaption+Self.gridGap }
+ var gridColumns:Int {
+  let fit = max(1,Int((gridViewport.width+Self.gridGap)/gridPitchX))
+  return min(max(1,urls.count),fit)
+ }
+ var gridContentRows:Int { max(1,(max(1,urls.count)+gridColumns-1)/gridColumns) }
+ var gridVisibleRows:Int {
+  let fit = max(1,Int((gridViewport.height+Self.gridGap)/gridPitchY))
+  return min(gridContentRows,fit)
+ }
+ var gridCellWidth:CGFloat { thumbnailSize }
+ var gridCellHeight:CGFloat { thumbnailSize+Self.gridCaption }
+ var sizeSliderRect:NSRect {
+  guard expanded, !listMode else { return .zero }
+  let right = (filterButtonRect.width > 0 ? filterButtonRect.minX : viewSwitchRect.minX)-12
+  let width = min(108,right-56)
+  guard width >= 76 else { return .zero }
+  return NSRect(x:right-width,y:bounds.height-48,width:width,height:28)
+ }
+ var sizeTrackRect:NSRect {
+  let slider = sizeSliderRect
+  return NSRect(x:slider.minX+24,y:slider.midY-2,width:max(8,slider.width-50),height:4)
+ }
+ func thumbnailSize(atX x:CGFloat)->CGFloat {
+  let track = sizeTrackRect
+  let t = min(1,max(0,(x-track.minX)/max(1,track.width)))
+  return Self.thumbnailMin+t*(Self.thumbnailMax-Self.thumbnailMin)
+ }
+ func drawSizeSlider() {
+  let slider = sizeSliderRect
+  guard slider.width > 0 else { return }
+  let radius = slider.height/2
+  box(slider,radius,NSColor.white.withAlphaComponent(0.42))
+  let border = NSBezierPath(roundedRect:slider.insetBy(dx:0.6,dy:0.6),xRadius:radius,yRadius:radius)
+  NSColor.white.withAlphaComponent(0.7).setStroke(); border.lineWidth = 0.8; border.stroke()
+  let track = sizeTrackRect
+  box(track,2,NSColor.labelColor.withAlphaComponent(0.14))
+  let span = Self.thumbnailMax-Self.thumbnailMin
+  let t = min(1,max(0,(thumbnailSize-Self.thumbnailMin)/span))
+  box(NSRect(x:track.minX,y:track.minY,width:max(4,track.width*t),height:4),2,NSColor(calibratedRed:0.27,green:0.36,blue:0.90,alpha:0.9))
+  let knob = NSRect(x:track.minX+track.width*t-7,y:slider.midY-7,width:14,height:14)
+  box(knob,7,NSColor.white)
+  NSColor.labelColor.withAlphaComponent(0.22).setStroke()
+  let ring = NSBezierPath(ovalIn:knob.insetBy(dx:0.4,dy:0.4)); ring.lineWidth = 0.8; ring.stroke()
+  box(NSRect(x:slider.minX+8,y:slider.midY-3,width:6,height:6),1.5,NSColor.labelColor.withAlphaComponent(0.38))
+  box(NSRect(x:slider.maxX-18,y:slider.midY-5,width:10,height:10),2.5,NSColor.labelColor.withAlphaComponent(0.5))
+ }
+ var gridContentWidth:CGFloat { CGFloat(gridColumns)*gridPitchX-Self.gridGap }
+ var gridOriginX:CGFloat { gridViewport.minX+max(0,(gridViewport.width-gridContentWidth)/2) }
+ var gridContentHeight:CGFloat { CGFloat(gridContentRows)*gridPitchY-Self.gridGap }
+ var maxGridScroll:CGFloat { max(0,gridContentHeight-gridViewport.height) }
+ func clampScroll() {
+  gridScroll = min(max(0,gridScroll),maxGridScroll)
+  let listMax = max(0,CGFloat(max(0,urls.count-listVisibleCount))*listRowHeight)
+  listScroll = min(max(0,listScroll),listMax)
+ }
+ func revealIndex(_ index:Int) {
+  guard expanded, urls.indices.contains(index) else { return }
+  if listMode {
+   let y = CGFloat(index)*listRowHeight
+   let viewHeight = CGFloat(listVisibleCount)*listRowHeight
+   if y < listScroll { listScroll = y }
+   else if y+listRowHeight > listScroll+viewHeight { listScroll = y+listRowHeight-viewHeight }
+  } else {
+   let y = CGFloat(index/gridColumns)*gridPitchY
+   if y < gridScroll { gridScroll = y }
+   else if y+gridCellHeight > gridScroll+gridViewport.height { gridScroll = y+gridCellHeight-gridViewport.height }
+  }
+  clampScroll()
+ }
+ func gridIndex(at point:NSPoint)->Int? {
+  guard expanded, !listMode else { return nil }
+  let view = gridViewport
+  guard point.x >= view.minX, point.x <= view.maxX, point.y >= view.minY, point.y <= view.maxY else { return nil }
+  let localX = point.x-gridOriginX
+  guard localX >= 0 else { return nil }
+  let col = Int(localX/gridPitchX)
+  guard col >= 0, col < gridColumns, localX-CGFloat(col)*gridPitchX <= thumbnailSize+0.5 else { return nil }
+  let fromTop = view.maxY-(point.y-gridScroll)
+  guard fromTop >= 0 else { return nil }
+  let row = Int(fromTop/gridPitchY)
+  guard row >= 0, fromTop-CGFloat(row)*gridPitchY <= gridCellHeight+0.5 else { return nil }
+  let index = row*gridColumns+col
+  guard urls.indices.contains(index) else { return nil }
+  return index
+ }
+ func drawScrollbar(content:CGFloat,visible:CGFloat,offset:CGFloat) {
+  guard content > visible+0.5 else { return }
+  let track = NSRect(x:bounds.width-18,y:gridViewport.minY+6,width:3,height:max(24,gridViewport.height-12))
+  box(track,1.5,NSColor.labelColor.withAlphaComponent(0.08))
+  let thumbH = max(22,track.height*visible/content)
+  let travel = max(0,track.height-thumbH)
+  let progress = min(1,max(0,offset/max(1,content-visible)))
+  box(NSRect(x:track.minX,y:track.maxY-thumbH-travel*progress,width:3,height:thumbH),1.5,NSColor.labelColor.withAlphaComponent(0.32))
+ }
  func toggleExpanded() {
   if recentMode { return }
   guard let host = window else { return }
@@ -490,68 +811,116 @@ final class ShelfView: NSView, NSDraggingSource, QLPreviewPanelDataSource, QLPre
  }
  func box(_ rect:NSRect,_ radius:CGFloat,_ color:NSColor) { color.setFill(); NSBezierPath(roundedRect:rect,xRadius:radius,yRadius:radius).fill() }
  override func draggingExited(_ sender:NSDraggingInfo?) { hovering = false; needsDisplay = true }
+ func placeSearchField() {
+  guard recentMode, searchEditorRect.width > 0 else { searchField?.isHidden = true; return }
+  let field:NSTextField
+  if let existing = searchField { field = existing }
+  else {
+   let created = NSTextField(frame:searchEditorRect)
+   created.isBordered = false
+   created.isBezeled = false
+   created.drawsBackground = false
+   created.backgroundColor = .clear
+   created.focusRingType = .none
+   created.font = .systemFont(ofSize:13)
+   created.textColor = NSColor(calibratedRed:0.16,green:0.20,blue:0.25,alpha:1)
+   created.placeholderAttributedString = NSAttributedString(string:"搜索",attributes:[.font:NSFont.systemFont(ofSize:13),.foregroundColor:NSColor.secondaryLabelColor.withAlphaComponent(0.72)])
+   created.delegate = self
+   if let cell = created.cell as? NSTextFieldCell {
+    cell.isBordered = false; cell.isBezeled = false; cell.drawsBackground = false
+    cell.backgroundColor = .clear; cell.focusRingType = .none
+    cell.usesSingleLineMode = true; cell.isScrollable = true
+   }
+   addSubview(created)
+   searchField = created
+   field = created
+  }
+  field.isHidden = false
+  if field.frame != searchEditorRect { field.frame = searchEditorRect }
+ }
  override func layout() {
   super.layout()
+  clampScroll()
+  placeSearchField()
+  let headerY = bounds.height-50
   for case let button as NSButton in subviews {
-   if button.toolTip == "更多操作" { button.isHidden = expanded }
-   if button.toolTip == "隐藏暂存架" { button.image = NSImage(systemSymbolName:expanded && !recentMode ? "chevron.left" : "xmark",accessibilityDescription:recentMode ? "最近 7 天 · 自动更新" : expanded ? "返回叠放" : "隐藏暂存架") }
+   if button.toolTip == "更多操作" { button.isHidden = expanded; button.frame = NSRect(x:bounds.width-50,y:headerY,width:30,height:30) }
+   if button.toolTip == "隐藏暂存架" {
+    button.frame = NSRect(x:18,y:headerY,width:30,height:30)
+    button.image = NSImage(systemSymbolName:expanded && !recentMode ? "chevron.left" : "xmark",accessibilityDescription:recentMode ? "最近 7 天 · 自动更新" : expanded ? "返回叠放" : "隐藏暂存架")
+   }
    if button.title == "清空" { button.isHidden = !urls.isEmpty || bounds.width < 240 || bounds.height < 240 }
   }
  }
  override func draw(_ dirtyRect:NSRect) {
+  clampScroll()
   super.draw(dirtyRect)
   let ink = NSColor(calibratedRed:0.16,green:0.20,blue:0.25,alpha:1)
   let muted = NSColor(calibratedWhite:0.49,alpha:1)
   let accent = NSColor(calibratedRed:0.27,green:0.36,blue:0.90,alpha:1)
   box(bounds,28,NSColor.white.withAlphaComponent(0.12))
-  let heading = recentMode ? "最近下载" : expanded ? "\(urls.count) 个文件" : "dropyy"
-  let headingFont = NSFont.systemFont(ofSize:14,weight:.medium)
-  let headingSize = (heading as NSString).size(withAttributes:[.font:headingFont])
-  (heading as NSString).draw(at:NSPoint(x:(expanded ? 60 : bounds.midX-headingSize.width/2),y:bounds.height-27-headingSize.height/2),withAttributes:[.font:headingFont,.foregroundColor:muted])
+  if searchFieldRect.width == 0 || searchFieldRect.minX > 80 {
+   let heading = recentMode ? "最近下载" : expanded ? "\(urls.count) 个文件" : "dropyy"
+   let headingFont = NSFont.systemFont(ofSize:14,weight:.medium)
+   let headingSize = (heading as NSString).size(withAttributes:[.font:headingFont])
+   (heading as NSString).draw(at:NSPoint(x:(expanded ? 62 : bounds.midX-headingSize.width/2),y:viewSwitchRect.midY-headingSize.height/2),withAttributes:[.font:headingFont,.foregroundColor:muted])
+  }
   if expanded {
    let control = viewSwitchRect
-   box(control,15,NSColor.labelColor.withAlphaComponent(0.06))
-   box(NSRect(x:control.minX+(listMode ? 36 : 0)+2,y:control.minY+2,width:32,height:26),13,NSColor.white.withAlphaComponent(0.7))
+   box(control,16,NSColor.labelColor.withAlphaComponent(0.06))
+   box(NSRect(x:control.minX+(listMode ? 36 : 0)+2,y:control.minY+2,width:32,height:28),14,NSColor.white.withAlphaComponent(0.7))
    for (index,symbol) in ["square.grid.2x2","list.bullet"].enumerated() {
-    NSImage(systemSymbolName:symbol,accessibilityDescription:index == 0 ? "网格" : "列表")?.draw(in:NSRect(x:control.minX+CGFloat(index)*36+10,y:control.minY+7,width:16,height:16))
+    NSImage(systemSymbolName:symbol,accessibilityDescription:index == 0 ? "网格" : "列表")?.draw(in:NSRect(x:control.minX+CGFloat(index)*36+10,y:control.minY+8,width:16,height:16))
    }
+   if !listMode { drawSizeSlider() }
+   if recentMode { drawSearchChrome(accent:accent,muted:muted); drawFilterButton() }
+  }
+  if recentMode && expanded && urls.isEmpty {
+   let message = !searchQuery.isEmpty ? "没有匹配的文件" : (typeFilter == "all" ? "\(rangeTitle)没有文件" : "没有\(filterTitle)")
+   text(message,NSRect(x:20,y:bounds.midY-8,width:bounds.width-40,height:22),14,muted,.medium)
+   drawFooter(ink)
+   return
   }
   if let first = urls.first {
    let area = NSRect(x:14,y:43,width:bounds.width-28,height:max(35,bounds.height-87))
    if expanded && listMode {
     let rowHeight = listRowHeight
+    let clip = gridViewport
+    NSGraphicsContext.saveGraphicsState()
+    NSBezierPath(rect:clip).addClip()
     for (index,url) in urls.enumerated() {
-     let y = bounds.height-64-CGFloat(index+1)*rowHeight
+     let y = gridViewport.maxY-CGFloat(index+1)*rowHeight+listScroll
+     if y+rowHeight < clip.minY || y > clip.maxY { continue }
      if selectedURLs.contains(url) { box(NSRect(x:18,y:y+1,width:bounds.width-36,height:rowHeight-2),7,NSColor.controlAccentColor.withAlphaComponent(0.12)) }
-     let iconSize = max(1,min(34,rowHeight-6))
+     let iconSize = max(1,min(40,rowHeight-8))
      let image = preview(url) ?? NSWorkspace.shared.icon(forFile:url.path)
      drawPreview(image,in:NSRect(x:23,y:y+(rowHeight-iconSize)/2,width:iconSize,height:iconSize))
      if rowHeight >= 17 {
       let fontSize = min(12,rowHeight*0.42)
-      text(url.lastPathComponent,NSRect(x:65,y:y+(rowHeight-17)/2,width:bounds.width-165,height:17),fontSize,ink,.medium)
+      text(url.lastPathComponent,NSRect(x:70,y:y+(rowHeight-17)/2,width:bounds.width-170,height:17),fontSize,ink,.medium)
       let bytes = (try? url.resourceValues(forKeys:[.fileSizeKey]))?.fileSize ?? 0
-      text(ByteCountFormatter.string(fromByteCount:Int64(bytes),countStyle:.file),NSRect(x:bounds.width-88,y:y+(rowHeight-17)/2,width:72,height:17),min(11,fontSize),muted)
+      text(ByteCountFormatter.string(fromByteCount:Int64(bytes),countStyle:.file),NSRect(x:bounds.width-96,y:y+(rowHeight-17)/2,width:72,height:17),min(11,fontSize),muted)
      }
-     if index > 0 { box(NSRect(x:65,y:y+rowHeight,width:bounds.width-88,height:0.5),0,NSColor.labelColor.withAlphaComponent(0.06)) }
+     if index > 0 { box(NSRect(x:70,y:y+rowHeight,width:bounds.width-96,height:0.5),0,NSColor.labelColor.withAlphaComponent(0.06)) }
     }
+    NSGraphicsContext.restoreGraphicsState()
+    drawScrollbar(content:CGFloat(urls.count)*rowHeight,visible:CGFloat(listVisibleCount)*rowHeight,offset:listScroll)
    } else if expanded {
-    let width = (bounds.width-36)/CGFloat(gridColumns)
+    let clip = gridViewport
+    NSGraphicsContext.saveGraphicsState()
+    NSBezierPath(rect:clip).addClip()
     for (index,url) in urls.enumerated() {
-     let x = 18+CGFloat(index%gridColumns)*width
-     let y = bounds.height-64-CGFloat(index/gridColumns+1)*gridCellHeight
-     if selectedURLs.contains(url) { box(NSRect(x:x+3,y:y+2,width:width-6,height:gridCellHeight-4),10,NSColor.controlAccentColor.withAlphaComponent(0.12)) }
+     let col = index%gridColumns, row = index/gridColumns
+     let x = gridOriginX+CGFloat(col)*gridPitchX
+     let y = clip.maxY-CGFloat(row)*gridPitchY-gridCellHeight+gridScroll
+     if y+gridCellHeight < clip.minY || y > clip.maxY { continue }
+     if selectedURLs.contains(url) { box(NSRect(x:x-4,y:y-2,width:thumbnailSize+8,height:gridCellHeight+4),12,NSColor.controlAccentColor.withAlphaComponent(0.12)) }
      let image = preview(url) ?? NSWorkspace.shared.icon(forFile:url.path)
-     let detail = gridCellHeight >= 100 && width >= 90
-     let name = gridCellHeight >= 65 && width >= 65
-     let footer:CGFloat = detail ? 42 : (name ? 23 : 0)
-     let pad = min(10,width*0.08,gridCellHeight*0.06)
-     drawPreview(image,in:NSRect(x:x+pad,y:y+footer+pad,width:max(1,width-2*pad),height:max(1,gridCellHeight-footer-2*pad)))
-     if name { text(url.lastPathComponent,NSRect(x:x+5,y:y+(detail ? 23 : 3),width:width-10,height:18),11,ink,.medium) }
-     if detail {
-      let bytes = (try? url.resourceValues(forKeys:[.fileSizeKey]))?.fileSize ?? 0
-      text(ByteCountFormatter.string(fromByteCount:Int64(bytes),countStyle:.file),NSRect(x:x+5,y:y+4,width:width-10,height:16),10,muted)
-     }
+     drawPreview(image,in:NSRect(x:x,y:y+Self.gridCaption,width:thumbnailSize,height:thumbnailSize))
+     text(url.lastPathComponent,NSRect(x:x,y:y+2,width:thumbnailSize,height:16),11,ink,.medium)
     }
+    NSGraphicsContext.restoreGraphicsState()
+    drawScrollbar(content:gridContentHeight,visible:clip.height,offset:gridScroll)
    } else if urls.count > 1 {
     let cards = Array(urls.suffix(3))
     for (index,url) in cards.enumerated() {
@@ -567,26 +936,7 @@ final class ShelfView: NSView, NSDraggingSource, QLPreviewPanelDataSource, QLPre
      NSGraphicsContext.restoreGraphicsState()
     }
    } else { drawPreview(preview(first) ?? NSWorkspace.shared.icon(forFile:first.path),in:area) }
-   let label = footerRect
-   box(label,14,NSColor.labelColor.withAlphaComponent(footerHover ? 0.12 : 0.065))
-   let border = NSBezierPath(roundedRect:label.insetBy(dx:0.5,dy:0.5),xRadius:14,yRadius:14)
-   NSColor.white.withAlphaComponent(0.4).setStroke(); border.lineWidth = 0.7; border.stroke()
-   let font = NSFont.systemFont(ofSize:12,weight:.medium)
-   let measured = (footerCaption as NSString).size(withAttributes:[.font:font])
-   let textWidth = min(measured.width,label.width-32)
-   let arrowWidth:CGFloat = 7, gap:CGFloat = 8
-   let startX = label.midX-(textWidth+gap+arrowWidth)/2
-   let paragraph = NSMutableParagraphStyle(); paragraph.lineBreakMode = .byTruncatingMiddle
-   (footerCaption as NSString).draw(in:NSRect(x:startX,y:label.midY-measured.height/2,width:textWidth,height:measured.height),withAttributes:[.font:font,.foregroundColor:ink,.paragraphStyle:paragraph])
-   // Draw the chevron geometrically to avoid SF Symbol image padding shifting its center.
-   let arrowX = startX+textWidth+gap
-   let chevron = NSBezierPath(); chevron.lineWidth = 1.3; chevron.lineCapStyle = .round; chevron.lineJoinStyle = .round
-   if expanded {
-    chevron.move(to:NSPoint(x:arrowX,y:label.midY-2)); chevron.line(to:NSPoint(x:arrowX+3.5,y:label.midY+2)); chevron.line(to:NSPoint(x:arrowX+7,y:label.midY-2))
-   } else {
-    chevron.move(to:NSPoint(x:arrowX+1,y:label.midY+4)); chevron.line(to:NSPoint(x:arrowX+5,y:label.midY)); chevron.line(to:NSPoint(x:arrowX+1,y:label.midY-4))
-   }
-   ink.setStroke(); chevron.stroke()
+   drawFooter(ink)
    return
   }
   if bounds.width < 240 || bounds.height < 240 {
@@ -625,6 +975,94 @@ final class ShelfView: NSView, NSDraggingSource, QLPreviewPanelDataSource, QLPre
   }
   text(urls.isEmpty ? "准备好接收" : "\(urls.count) 项 · 拖动卡片，全部带走",NSRect(x:24,y:23,width:bounds.width-155,height:20),11,muted)
  }
+ func drawSearchChrome(accent:NSColor,muted:NSColor) {
+  let rect = searchFieldRect
+  guard rect.width > 0 else { return }
+  let radius = rect.height/2
+  box(rect,radius,NSColor.white.withAlphaComponent(searchFocused ? 0.72 : 0.42))
+  let border = NSBezierPath(roundedRect:rect.insetBy(dx:0.6,dy:0.6),xRadius:radius,yRadius:radius)
+  (searchFocused ? accent.withAlphaComponent(0.85) : NSColor.white.withAlphaComponent(0.7)).setStroke()
+  border.lineWidth = searchFocused ? 1.4 : 0.8
+  border.stroke()
+  if let base = NSImage(systemSymbolName:"magnifyingglass",accessibilityDescription:"搜索")?.withSymbolConfiguration(.init(pointSize:12,weight:.medium)) {
+   let symbol = NSRect(x:rect.minX+11,y:rect.midY-6,width:12,height:12)
+   let tinted = NSImage(size:symbol.size,flipped:false) { dst in
+    base.draw(in:NSRect(origin:.zero,size:symbol.size))
+    muted.set(); dst.fill(using:.sourceAtop); return true
+   }
+   tinted.draw(in:symbol)
+  }
+  let clear = searchClearRect
+  guard clear.width > 0 else { return }
+  box(clear,7,NSColor.labelColor.withAlphaComponent(0.16))
+  let mark = NSBezierPath(); mark.lineWidth = 1.2; mark.lineCapStyle = .round
+  mark.move(to:NSPoint(x:clear.minX+4,y:clear.minY+4)); mark.line(to:NSPoint(x:clear.maxX-4,y:clear.maxY-4))
+  mark.move(to:NSPoint(x:clear.minX+4,y:clear.maxY-4)); mark.line(to:NSPoint(x:clear.maxX-4,y:clear.minY+4))
+  NSColor.white.setStroke(); mark.stroke()
+ }
+ func drawFilterButton() {
+  let rect = filterButtonRect
+  guard rect.width > 0 else { return }
+  let active = typeFilter != "all"
+  let tint = NSColor(calibratedRed:0.27,green:0.36,blue:0.90,alpha:1)
+  let radius = rect.height/2
+  box(rect,radius,active ? tint.withAlphaComponent(0.14) : NSColor.white.withAlphaComponent(0.42))
+  let border = NSBezierPath(roundedRect:rect.insetBy(dx:0.6,dy:0.6),xRadius:radius,yRadius:radius)
+  (active ? tint.withAlphaComponent(0.35) : NSColor.white.withAlphaComponent(0.7)).setStroke()
+  border.lineWidth = 0.8; border.stroke()
+  let font = NSFont.systemFont(ofSize:12,weight:.medium)
+  let color = active ? tint : NSColor(calibratedRed:0.16,green:0.20,blue:0.25,alpha:1)
+  let size = (filterTitle as NSString).size(withAttributes:[.font:font])
+  (filterTitle as NSString).draw(at:NSPoint(x:rect.minX+12,y:rect.midY-size.height/2),withAttributes:[.font:font,.foregroundColor:color])
+  let chevron = NSBezierPath(); chevron.lineWidth = 1.3; chevron.lineCapStyle = .round; chevron.lineJoinStyle = .round
+  let x = rect.maxX-16
+  chevron.move(to:NSPoint(x:x,y:rect.midY+2)); chevron.line(to:NSPoint(x:x+3.5,y:rect.midY-1.5)); chevron.line(to:NSPoint(x:x+7,y:rect.midY+2))
+  color.setStroke(); chevron.stroke()
+ }
+ func drawFooter(_ ink:NSColor) {
+  let label = footerRect
+  box(label,14,NSColor.labelColor.withAlphaComponent(footerHover ? 0.12 : 0.065))
+  let border = NSBezierPath(roundedRect:label.insetBy(dx:0.5,dy:0.5),xRadius:14,yRadius:14)
+  NSColor.white.withAlphaComponent(0.4).setStroke(); border.lineWidth = 0.7; border.stroke()
+  let font = NSFont.systemFont(ofSize:12,weight:.medium)
+  let measured = (footerCaption as NSString).size(withAttributes:[.font:font])
+  let textWidth = min(measured.width,label.width-32)
+  let arrowWidth:CGFloat = 7, gap:CGFloat = 8
+  let startX = label.midX-(textWidth+gap+arrowWidth)/2
+  let paragraph = NSMutableParagraphStyle(); paragraph.lineBreakMode = .byTruncatingMiddle
+  (footerCaption as NSString).draw(in:NSRect(x:startX,y:label.midY-measured.height/2,width:textWidth,height:measured.height),withAttributes:[.font:font,.foregroundColor:ink,.paragraphStyle:paragraph])
+  let arrowX = startX+textWidth+gap
+  let chevron = NSBezierPath(); chevron.lineWidth = 1.3; chevron.lineCapStyle = .round; chevron.lineJoinStyle = .round
+  if recentMode {
+   chevron.move(to:NSPoint(x:arrowX,y:label.midY+2)); chevron.line(to:NSPoint(x:arrowX+3.5,y:label.midY-2)); chevron.line(to:NSPoint(x:arrowX+7,y:label.midY+2))
+  } else if expanded {
+   chevron.move(to:NSPoint(x:arrowX,y:label.midY-2)); chevron.line(to:NSPoint(x:arrowX+3.5,y:label.midY+2)); chevron.line(to:NSPoint(x:arrowX+7,y:label.midY-2))
+  } else {
+   chevron.move(to:NSPoint(x:arrowX+1,y:label.midY+4)); chevron.line(to:NSPoint(x:arrowX+5,y:label.midY)); chevron.line(to:NSPoint(x:arrowX+1,y:label.midY-4))
+  }
+  ink.setStroke(); chevron.stroke()
+ }
+ override func magnify(with event:NSEvent) {
+  guard expanded, !listMode else { super.magnify(with:event); return }
+  setThumbnailSize(thumbnailSize*(1+event.magnification))
+ }
+ override func scrollWheel(with event:NSEvent) {
+  guard expanded, !urls.isEmpty else { super.scrollWheel(with:event); return }
+  if !listMode && event.modifierFlags.contains(.option) {
+   let step = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY*0.4 : event.scrollingDeltaY*6
+   setThumbnailSize(thumbnailSize+step); return
+  }
+  var delta = event.scrollingDeltaY
+  if !event.hasPreciseScrollingDeltas { delta *= listMode ? listRowHeight : gridCellHeight }
+  if listMode {
+   guard urls.count > listVisibleCount else { return }
+   listScroll -= delta
+  } else {
+   guard maxGridScroll > 0 else { return }
+   gridScroll -= delta
+  }
+  clampScroll(); needsDisplay = true
+ }
  override func acceptsFirstMouse(for event:NSEvent?)->Bool { true }
  override var mouseDownCanMoveWindow: Bool { false }
  override func mouseDown(with event:NSEvent) {
@@ -633,20 +1071,29 @@ final class ShelfView: NSView, NSDraggingSource, QLPreviewPanelDataSource, QLPre
    listMode = origin.x >= viewSwitchRect.midX
    UserDefaults.standard.set(listMode,forKey:"ExpandedListMode"); needsDisplay = true; return
   }
-  if origin.y > bounds.height-42 { window?.performDrag(with:event); return }
+  if searchClearRect.contains(origin) { searchField?.stringValue = ""; updateSearch(""); needsDisplay = true; return }
+  if searchFieldRect.contains(origin) { window?.makeFirstResponder(searchField); return }
+  if filterButtonRect.contains(origin) { showTypeFilterMenu(); return }
+  if sizeSliderRect.contains(origin) {
+   setThumbnailSize(thumbnailSize(atX:origin.x))
+   guard let host = window else { return }
+   while let next = host.nextEvent(matching:[.leftMouseDragged,.leftMouseUp]) {
+    if next.type == .leftMouseUp { return }
+    setThumbnailSize(thumbnailSize(atX:convert(next.locationInWindow,from:nil).x))
+    host.displayIfNeeded()
+   }
+   return
+  }
+  if origin.y > bounds.height-Self.chromeTop && !searchFieldRect.contains(origin) { window?.performDrag(with:event); return }
+  if recentMode && footerRect.contains(origin) { showRangeMenu(); return }
   guard !urls.isEmpty, let host = window else { return }
   host.makeKey(); host.makeFirstResponder(self)
   var clickedIndex:Int?
   var selected = urls
-  if expanded && listMode && origin.y >= 43 && origin.y < bounds.height-64 {
-   let index = Int((bounds.height-64-origin.y)/listRowHeight)
+  if expanded && listMode && origin.y >= gridViewport.minY && origin.y < gridViewport.maxY {
+   let index = Int((gridViewport.maxY-origin.y+listScroll)/listRowHeight)
    guard urls.indices.contains(index) else { selectedURLs.removeAll(); needsDisplay = true; return }; clickedIndex = index
-  } else if expanded && origin.y >= 43 && origin.y < bounds.height-44 {
-   let col = Int((origin.x-18)/((bounds.width-36)/CGFloat(gridColumns)))
-   let row = Int((bounds.height-64-origin.y)/gridCellHeight)
-   guard origin.x >= 18, origin.y < bounds.height-64, col >= 0, col < gridColumns, row >= 0, row < gridRows else { return }
-   let index = row*gridColumns + col
-   guard urls.indices.contains(index) else { return }
+  } else if let index = gridIndex(at:origin) {
    clickedIndex = index
   }
   let modified = event.modifierFlags.intersection([.command,.shift]).isEmpty == false
@@ -658,7 +1105,7 @@ final class ShelfView: NSView, NSDraggingSource, QLPreviewPanelDataSource, QLPre
   }
   while let next = host.nextEvent(matching:[.leftMouseDragged,.leftMouseUp]) {
    if next.type == .leftMouseUp {
-    if footerRect.contains(origin) { toggleExpanded() }
+    if footerRect.contains(origin) { if recentMode { showRangeMenu() } else { toggleExpanded() } }
     else if let index = clickedIndex, !modified {
      selectItem(index,flags:[])
      if event.clickCount == 2 { NSWorkspace.shared.open(urls[index]) }
@@ -929,6 +1376,7 @@ if CommandLine.arguments.contains("--test-layout") {
  _ = NSApplication.shared
  let host = ShelfWindow(contentRect:NSRect(x:100,y:100,width:190,height:190),styleMask:[.borderless,.resizable],backing:.buffered,defer:false)
  let view = ShelfView(frame:NSRect(x:0,y:0,width:190,height:190)); host.contentView = view
+ view.setThumbnailSize(ShelfView.thumbnailDefault,persist:false)
  view.urls = (0..<5).map { URL(fileURLWithPath:"/tmp/selection-\($0)") }
  view.selectItem(0,flags:[]); assert(view.selectedURLs == [view.urls[0]])
  view.selectItem(2,flags:.command); assert(view.selectedURLs.count == 2)
@@ -951,22 +1399,74 @@ if CommandLine.arguments.contains("--test-layout") {
  for _ in 0..<5 {
   view.toggleExpanded()
   assert(view.expanded && host.minSize.width == 300)
-  for size in [NSSize(width:300,height:310),NSSize(width:440,height:430),NSSize(width:650,height:500)] {
+   var capacityAt100:[Int] = []
+   for size in [NSSize(width:300,height:310),NSSize(width:440,height:430),NSSize(width:650,height:500)] {
    host.setContentSize(size); host.contentView?.layoutSubtreeIfNeeded()
    for count in [1,3,4,8,20,100] {
     view.urls = (0..<count).map { URL(fileURLWithPath:"/tmp/test-\($0).png") }
-    assert(view.gridColumns*view.gridRows >= count)
-    assert(view.gridCellHeight*CGFloat(view.gridRows) <= view.bounds.height-108+0.01)
+    view.gridScroll = 0
+    assert(view.gridColumns*view.gridContentRows >= count)
+    let slots = view.gridColumns*view.gridVisibleRows
+    assert(slots >= 1 && min(count,slots) >= 1)
+    assert(view.gridCellHeight*CGFloat(view.gridVisibleRows) <= view.gridViewport.height+0.01)
+    assert(abs(view.gridCellWidth-view.thumbnailSize) < 0.01)
+    assert(abs(view.gridCellHeight-(view.thumbnailSize+ShelfView.gridCaption)) < 0.01)
     for index in 0..<count {
      let row = index/view.gridColumns, col = index%view.gridColumns
-     assert(row < view.gridRows && row*view.gridColumns+col == index)
+     assert(row < view.gridContentRows && row*view.gridColumns+col == index)
     }
+    view.gridScroll = 100000; view.clampScroll()
+    assert(abs(view.gridScroll-view.maxGridScroll) < 0.01)
+    view.gridScroll = 0
+    if count == 100 { capacityAt100.append(view.gridColumns*view.gridVisibleRows) }
    }
   }
+  assert(capacityAt100 == capacityAt100.sorted() && Set(capacityAt100).count == capacityAt100.count)
   view.toggleExpanded()
   assert(!view.expanded && host.frame == initial && view.bounds.size == initial.size)
  }
- print("PASS: 5 expand/resize/collapse cycles; exact compact frame restored; all-file layouts for 1,3,4,8,20,100 items at every size")
+ host.setContentSize(NSSize(width:650,height:500)); host.contentView?.layoutSubtreeIfNeeded()
+ view.urls = (0..<100).map { URL(fileURLWithPath:"/tmp/size-\($0).png") }
+ view.setThumbnailSize(ShelfView.thumbnailMax,persist:false)
+ let fewer = view.gridColumns*view.gridVisibleRows
+ view.setThumbnailSize(ShelfView.thumbnailMin,persist:false)
+ let more = view.gridColumns*view.gridVisibleRows
+ assert(more > fewer)
+ view.setThumbnailSize(1,persist:false); assert(view.thumbnailSize == ShelfView.thumbnailMin)
+ view.setThumbnailSize(1000,persist:false); assert(view.thumbnailSize == ShelfView.thumbnailMax)
+ assert(ShelfView.fileKind(URL(fileURLWithPath:"/tmp/a.png")) == "image")
+ assert(ShelfView.fileKind(URL(fileURLWithPath:"/tmp/a.jpg")) == "image")
+ assert(ShelfView.fileKind(URL(fileURLWithPath:"/tmp/a.mp4")) == "video")
+ assert(ShelfView.fileKind(URL(fileURLWithPath:"/tmp/a.mov")) == "video")
+ assert(ShelfView.fileKind(URL(fileURLWithPath:"/tmp/a.mp3")) == "audio")
+ assert(ShelfView.fileKind(URL(fileURLWithPath:"/tmp/a.pdf")) == "document")
+ assert(ShelfView.fileKind(URL(fileURLWithPath:"/tmp/a.docx")) == "document")
+ assert(ShelfView.fileKind(URL(fileURLWithPath:"/tmp/a.dmg")) == "other")
+ view.recentMode = true
+ view.recentFiles = ["png","jpg","mp4","mp3","pdf","dmg"].map { URL(fileURLWithPath:"/tmp/filter.\($0)") }
+ view.setTypeFilter("all",persist:false); assert(view.urls.count == 6)
+ view.setTypeFilter("image",persist:false); assert(Set(view.urls.map { $0.pathExtension }) == ["png","jpg"])
+ view.setTypeFilter("video",persist:false); assert(view.urls.map { $0.pathExtension } == ["mp4"])
+ view.setTypeFilter("audio",persist:false); assert(view.urls.map { $0.pathExtension } == ["mp3"])
+ view.setTypeFilter("document",persist:false); assert(view.urls.map { $0.pathExtension } == ["pdf"])
+ view.setTypeFilter("other",persist:false); assert(view.urls.map { $0.pathExtension } == ["dmg"])
+ view.setTypeFilter("nope",persist:false); assert(view.typeFilter == "all" && view.urls.count == 6)
+ let now = Date()
+ view.recentDates = Dictionary(uniqueKeysWithValues:view.recentFiles.map { ($0,now) })
+ view.recentDates[URL(fileURLWithPath:"/tmp/filter.png")] = now.addingTimeInterval(-4*86400)
+ view.setRange(1,persist:false); assert(!view.urls.map { $0.pathExtension }.contains("png"))
+ view.setRange(7,persist:false); assert(view.urls.count == 6)
+ view.updateSearch("pdf"); assert(view.urls.map { $0.pathExtension } == ["pdf"])
+ view.updateSearch("PDF"); assert(view.urls.map { $0.pathExtension } == ["pdf"])
+ view.updateSearch(""); assert(view.urls.count == 6)
+ let week = ShelfView.rangeCutoff(days:7)
+ assert(ShelfView.includeRecent(date:now,cutoff:week,previousSignature:nil,signature:"a",firstPass:true))
+ assert(!ShelfView.includeRecent(date:now,cutoff:week,previousSignature:nil,signature:"a",firstPass:false))
+ assert(ShelfView.includeRecent(date:now,cutoff:week,previousSignature:"a",signature:"a",firstPass:false))
+ assert(!ShelfView.includeRecent(date:now,cutoff:week,previousSignature:"b",signature:"a",firstPass:false))
+ assert(!ShelfView.includeRecent(date:now.addingTimeInterval(-10*86400),cutoff:week,previousSignature:nil,signature:"a",firstPass:true))
+ view.trashSelected()
+ print("PASS: search, date range, immediate first scan, and empty trash selection")
  exit(0)
 }
 if CommandLine.arguments.contains("--test-resize") {
