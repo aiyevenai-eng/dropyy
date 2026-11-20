@@ -1,3 +1,6 @@
 .DS_Store
 dropyy.app
 *.o
+*.zip
+relaunch.sh
+*.zip
