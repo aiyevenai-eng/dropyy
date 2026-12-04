@@ -5,13 +5,17 @@ import UniformTypeIdentifiers
 import PDFKit
 import Quartz
 import Carbon
+import ServiceManagement
 
 struct DragShakeDetector {
  var lastTime:TimeInterval = 0
  var turningX:CGFloat?
  var direction:CGFloat = 0
  var reversals = 0
- mutating func reset() { turningX = nil; direction = 0; reversals = 0; lastTime = 0 }
+ var firstReversalTime:TimeInterval?
+ mutating func reset() {
+  turningX = nil; direction = 0; reversals = 0; lastTime = 0; firstReversalTime = nil
+ }
  mutating func sample(x:CGFloat,time:TimeInterval,dragging:Bool)->Bool {
   guard dragging else { reset(); return false }
   if time-lastTime > 0.7 { reset() }
@@ -23,7 +27,11 @@ struct DragShakeDetector {
    return false
   }
   if delta*direction >= 0 { turningX = x; return false }
-  if abs(delta) >= 20 {
+  if abs(delta) >= 17 {
+   if let firstReversalTime, time-firstReversalTime > 0.45 {
+    self.firstReversalTime = nil; reversals = 0
+   }
+   if firstReversalTime == nil { firstReversalTime = time }
    reversals += 1; direction = -direction; turningX = x
    if reversals >= 3 { reset(); return true }
   }
@@ -1334,6 +1342,9 @@ final class AppDelegate:NSObject,NSApplicationDelegate, NSWindowDelegate {
  var window:NSWindow!; var status:NSStatusItem!
  var isRecentWindow = false
  var recentController:AppDelegate?
+ var isAdditionalShelf = false
+ var additionalShelves:[AppDelegate] = []
+ weak var shelfOwner:AppDelegate?
  var shelfView:ShelfView? { window?.contentView?.subviews.first?.subviews.first as? ShelfView }
  var frameKey:String { isRecentWindow ? "RecentWindowFrame" : "ShelfFrame" }
  @objc func showRecentWindow() {
@@ -1349,10 +1360,47 @@ final class AppDelegate:NSObject,NSApplicationDelegate, NSWindowDelegate {
  var verticalShakeDetector = DragShakeDetector()
  var lastDragBoardCount = NSPasteboard(name:.drag).changeCount
  var activeFileDrag = false
- var shakeCooldown:TimeInterval = 0
+ var openedShelfForDrag = false
  func setupDragShake() {
-  // Disabled: auto-jumping the shelf to the cursor during file drags was too easy to
-  // trigger while dropping into editors (剪映 etc.) and felt like unwanted snap-to.
+  let timer = Timer(timeInterval:0.02,repeats:true) { [weak self] _ in self?.pollDragShake() }
+  timer.tolerance = 0.004; shakeTimer = timer
+  RunLoop.main.add(timer,forMode:.common)
+ }
+ func pollDragShake() {
+  let board = NSPasteboard(name:.drag)
+  let count = board.changeCount
+  guard NSEvent.pressedMouseButtons & 1 != 0 else {
+   shakeDetector.reset(); verticalShakeDetector.reset(); activeFileDrag = false; openedShelfForDrag = false
+   lastDragBoardCount = count; return
+  }
+  if count != lastDragBoardCount {
+   lastDragBoardCount = count
+   let types = board.types ?? []
+   let legacy = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+   activeFileDrag = types.contains(.fileURL) || types.contains(legacy) || types.contains(.png) || types.contains(.tiff) || types.contains(NSPasteboard.PasteboardType("com.apple.pasteboard.promised-file-url"))
+  }
+  guard activeFileDrag, !openedShelfForDrag else { return }
+  let now = ProcessInfo.processInfo.systemUptime
+  let pointer = NSEvent.mouseLocation
+  let horizontal = shakeDetector.sample(x:pointer.x,time:now,dragging:true)
+  let vertical = verticalShakeDetector.sample(x:pointer.y,time:now,dragging:true)
+  guard horizontal || vertical else { return }
+  guard let screen = NSScreen.screens.first(where:{$0.frame.contains(pointer)}) else { return }
+  openedShelfForDrag = true
+  shakeDetector.reset(); verticalShakeDetector.reset()
+  openAdditionalShelf(at:pointer,on:screen)
+ }
+ func openAdditionalShelf(at pointer:NSPoint,on screen:NSScreen) {
+  let target = AppDelegate()
+  target.isAdditionalShelf = true
+  target.shelfOwner = self
+  target.configureWindow()
+  additionalShelves.append(target)
+  let visible = screen.visibleFrame; var frame = target.window.frame
+  frame.origin.x = max(visible.minX,min(pointer.x-frame.width/2,visible.maxX-frame.width))
+  frame.origin.y = max(visible.minY,min(pointer.y-frame.height/2,visible.maxY-frame.height))
+  target.window.setFrame(frame,display:true)
+  target.window.orderFrontRegardless()
  }
  var hotkey:EventHotKeyRef?
  var hotkeyHandler:EventHandlerRef?
@@ -1380,16 +1428,86 @@ final class AppDelegate:NSObject,NSApplicationDelegate, NSWindowDelegate {
   let mods = UInt32(prefs.object(forKey:"ShortcutMods") as? Int ?? optionKey)
   if !registerShortcut(code:code,modifiers:mods) { openSettings(); shortcutNotice?.stringValue = "快捷键注册失败，可能已被占用，请设置其他组合。" }
  }
+ static let launchAtLoginKey = "LaunchAtLogin"
+ var launchAtLoginEnabled:Bool {
+  get {
+   if UserDefaults.standard.object(forKey:Self.launchAtLoginKey) == nil { return true }
+   return UserDefaults.standard.bool(forKey:Self.launchAtLoginKey)
+  }
+  set { UserDefaults.standard.set(newValue,forKey:Self.launchAtLoginKey) }
+ }
+ var launchAgentURL:URL {
+  FileManager.default.homeDirectoryForCurrentUser
+   .appendingPathComponent("Library/LaunchAgents/local.qingfang.shelf.frost.plist")
+ }
+ @discardableResult
+ func applyLaunchAtLogin(_ enabled:Bool)->String? {
+  launchAtLoginEnabled = enabled
+  let appURL = Bundle.main.bundleURL
+  if #available(macOS 13.0, *) {
+   let service = SMAppService.mainApp
+   do {
+    if enabled {
+     if service.status != .enabled { try service.register() }
+    } else if service.status == .enabled {
+     try service.unregister()
+    }
+    // Keep LaunchAgent in sync as a fallback when the app lives outside /Applications.
+    writeLaunchAgent(enabled:enabled,appURL:appURL)
+    return service.status == .requiresApproval ? "已请求开机启动，请在「系统设置 → 通用 → 登录项」里允许 dropyy。" : nil
+   } catch {
+    writeLaunchAgent(enabled:enabled,appURL:appURL)
+    return "已用登录项备用方式设置：\(error.localizedDescription)"
+   }
+  }
+  writeLaunchAgent(enabled:enabled,appURL:appURL)
+  return nil
+ }
+ func writeLaunchAgent(enabled:Bool,appURL:URL) {
+  let fm = FileManager.default
+  let plist = launchAgentURL
+  try? fm.createDirectory(at:plist.deletingLastPathComponent(),withIntermediateDirectories:true)
+  if !enabled {
+   if fm.fileExists(atPath:plist.path) {
+    try? fm.removeItem(at:plist)
+    let unload = Process(); unload.executableURL = URL(fileURLWithPath:"/bin/launchctl")
+    unload.arguments = ["unload",plist.path]
+    try? unload.run(); unload.waitUntilExit()
+   }
+   return
+  }
+  let body: [String:Any] = [
+   "Label":"local.qingfang.shelf.frost",
+   "ProgramArguments":["/usr/bin/open","-a",appURL.path],
+   "RunAtLoad":true,
+   "LimitLoadToSessionType":"Aqua"
+  ]
+  guard let data = try? PropertyListSerialization.data(fromPropertyList:body,format:.xml,options:0) else { return }
+  try? data.write(to:plist,options:.atomic)
+  let load = Process(); load.executableURL = URL(fileURLWithPath:"/bin/launchctl")
+  load.arguments = ["load","-w",plist.path]
+  try? load.run(); load.waitUntilExit()
+ }
+ @objc func toggleLaunchAtLogin(_ sender:NSButton) {
+  if let message = applyLaunchAtLogin(sender.state == .on) {
+   shortcutNotice?.stringValue = message
+  } else {
+   shortcutNotice?.stringValue = sender.state == .on ? "已开启开机自动启动。" : "已关闭开机自动启动。"
+  }
+ }
  @objc func openSettings() {
   if let existing = settingsWindow { existing.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true); return }
-  let panel = NSWindow(contentRect:NSRect(x:0,y:0,width:420,height:210),styleMask:[.titled,.closable],backing:.buffered,defer:false)
+  let panel = NSWindow(contentRect:NSRect(x:0,y:0,width:420,height:260),styleMask:[.titled,.closable],backing:.buffered,defer:false)
   panel.title = "dropyy 设置"; panel.isReleasedWhenClosed = false
-  let label = NSTextField(labelWithString:"全局快捷键"); label.font = .boldSystemFont(ofSize:16); label.frame = NSRect(x:24,y:155,width:300,height:26)
+  let label = NSTextField(labelWithString:"全局快捷键"); label.font = .boldSystemFont(ofSize:16); label.frame = NSRect(x:24,y:205,width:300,height:26)
   panel.contentView?.addSubview(label)
   let help = NSTextField(labelWithString:"显示 / 隐藏暂存架与最近下载 · 点击下方按钮录制组合键")
-  help.frame = NSRect(x:24,y:126,width:380,height:22); help.textColor = .secondaryLabelColor; panel.contentView?.addSubview(help)
-  let button = ShortcutRecorder(frame:NSRect(x:24,y:76,width:372,height:40)); button.bezelStyle = .rounded; button.title = shortcutLabel
+  help.frame = NSRect(x:24,y:176,width:380,height:22); help.textColor = .secondaryLabelColor; panel.contentView?.addSubview(help)
+  let button = ShortcutRecorder(frame:NSRect(x:24,y:126,width:372,height:40)); button.bezelStyle = .rounded; button.title = shortcutLabel
   button.onRecord = { [weak self] event in self?.recordShortcut(event) }; panel.contentView?.addSubview(button); recorder = button
+  let launch = NSButton(checkboxWithTitle:"开机时自动启动 dropyy",target:self,action:#selector(toggleLaunchAtLogin(_:)))
+  launch.frame = NSRect(x:24,y:78,width:372,height:24); launch.state = launchAtLoginEnabled ? .on : .off
+  panel.contentView?.addSubview(launch)
   let notice = NSTextField(wrappingLabelWithString:"需要包含 ⌘、⌥ 或 Control；更改后自动保存。")
   notice.frame = NSRect(x:24,y:20,width:372,height:44); notice.textColor = .secondaryLabelColor; notice.font = .systemFont(ofSize:12); panel.contentView?.addSubview(notice); shortcutNotice = notice
   settingsWindow = panel; panel.center(); panel.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
@@ -1493,7 +1611,15 @@ final class AppDelegate:NSObject,NSApplicationDelegate, NSWindowDelegate {
  }
 
  func applicationDidFinishLaunching(_ notification:Notification) {
-  let previousFrame = UserDefaults.standard.string(forKey:frameKey)
+  configureWindow()
+  show()
+  if !isRecentWindow {
+   setupShortcut(); setupControlExpandTap(); setupDragShake(); showRecentWindow()
+   if launchAtLoginEnabled { applyLaunchAtLogin(true) }
+  }
+ }
+ func configureWindow() {
+  let previousFrame = isAdditionalShelf ? nil : UserDefaults.standard.string(forKey:frameKey)
   window = ShelfWindow(contentRect:NSRect(x:0,y:0,width:300,height:320),styleMask:[.borderless,.resizable,.nonactivatingPanel],backing:.buffered,defer:false)
   window.title = isRecentWindow ? "dropyy · 最近下载" : "dropyy · 暂存架"; window.titlebarAppearsTransparent = true; window.titleVisibility = .hidden; window.appearance = NSAppearance(named:.aqua); window.level = .floating; window.isReleasedWhenClosed = false
   window.minSize = isRecentWindow ? ShelfView.expandedMinSize : ShelfView.compactMinSize
@@ -1512,7 +1638,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate, NSWindowDelegate {
   root.addSubview(glass)
   window.contentView = root
   let shelf = ShelfView(frame:glass.bounds)
-  if isRecentWindow { shelf.recentMode = true; shelf.expanded = true; shelf.startRecentMonitor() } else { shelf.restoreItems() }
+  if isRecentWindow { shelf.recentMode = true; shelf.expanded = true; shelf.startRecentMonitor() } else if !isAdditionalShelf { shelf.restoreItems() }
    shelf.autoresizingMask = [.width,.height]; glass.addSubview(shelf)
   func circle(_ symbol:String,_ x:CGFloat,_ action:Selector,_ hint:String) {
    let button = NSButton(frame:NSRect(x:x,y:278,width:30,height:30))
@@ -1524,7 +1650,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate, NSWindowDelegate {
    button.layer?.borderWidth = 0.6; button.layer?.borderColor = NSColor.white.withAlphaComponent(0.35).cgColor
    button.target = self; button.action = action; button.toolTip = hint; shelf.addSubview(button)
   }
-  circle("xmark",16,#selector(hideShelf),"隐藏暂存架")
+  circle("xmark",16,#selector(hideShelf),isAdditionalShelf ? "关闭暂存架" : "隐藏暂存架")
   circle("chevron.down",254,#selector(options(_:)),"更多操作")
   let clear = NSButton(title:"清空",target:shelf,action:#selector(ShelfView.clearItems)); clear.frame = NSRect(x:174,y:15,width:76,height:28); clear.autoresizingMask = [.minXMargin,.maxYMargin]; clear.bezelStyle = .rounded; shelf.addSubview(clear)
   let grip = ResizeGrip(frame:NSRect(x:270,y:0,width:30,height:30))
@@ -1532,7 +1658,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate, NSWindowDelegate {
   grip.toolTip = "拖动这里调整窗口大小"
   grip.setAccessibilityLabel("调整窗口大小")
   shelf.addSubview(grip)
-  if !isRecentWindow {
+  if !isRecentWindow && !isAdditionalShelf {
   status = NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength); status.button?.title = "dropyy"
   let menu = NSMenu(); menu.addItem(withTitle:"显示暂存架",action:#selector(show),keyEquivalent:"").target = self
   menu.addItem(withTitle:"设置…",action:#selector(openSettings),keyEquivalent:",").target = self
@@ -1556,17 +1682,21 @@ final class AppDelegate:NSObject,NSApplicationDelegate, NSWindowDelegate {
     }
    }
   }
-  applySettings(); show()
-  if !isRecentWindow { setupShortcut(); setupControlExpandTap(); setupDragShake(); showRecentWindow() }
+  applySettings()
  }
  func windowDidResize(_ notification:Notification) { saveFrame(); window.contentView?.subviews.first?.subviews.first?.needsDisplay = true }
  func windowDidMove(_ notification:Notification) { saveFrame() }
  func saveFrame() {
+  guard !isAdditionalShelf else { return }
   let shelf = window.contentView?.subviews.first?.subviews.first as? ShelfView
   let frame = (shelf?.expanded == true ? shelf?.compactFrame : nil) ?? window.frame
   UserDefaults.standard.set(NSStringFromRect(frame),forKey:frameKey)
  }
+ func windowWillClose(_ notification:Notification) {
+  shelfOwner?.additionalShelves.removeAll { $0 === self }
+ }
  @objc func hideShelf() {
+  if isAdditionalShelf { window.close(); return }
   if let shelf = window.contentView?.subviews.first?.subviews.first as? ShelfView, shelf.expanded && !isRecentWindow { shelf.toggleExpanded(); return }
   window.orderOut(nil)
   let main = mainDelegate()
@@ -1586,7 +1716,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate, NSWindowDelegate {
   let settingsItem = NSMenuItem(title:"窗口设置",action:nil,keyEquivalent:""); settingsItem.submenu = settings; menu.addItem(settingsItem)
   menu.addItem(.separator())
   menu.addItem(withTitle:"设置…",action:#selector(openSettings),keyEquivalent:",").target = self
-  menu.addItem(withTitle:"隐藏暂存架",action:#selector(hideShelf),keyEquivalent:"").target = self
+  menu.addItem(withTitle:isAdditionalShelf ? "关闭暂存架" : "隐藏暂存架",action:#selector(hideShelf),keyEquivalent:"").target = self
   menu.addItem(withTitle:"退出 dropyy",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
   styleMenu(menu)
   menu.popUp(positioning:nil,at:NSPoint(x:0,y:0),in:sender)
@@ -1609,12 +1739,34 @@ final class AppDelegate:NSObject,NSApplicationDelegate, NSWindowDelegate {
  }
  @objc func moveHelp() { window.isMovableByWindowBackground.toggle() }
  @objc func show() {
-  if isRecentWindow {
+  if isRecentWindow || isAdditionalShelf {
    window.orderFrontRegardless(); return
   }
   setPairWindowsVisible(true)
  }
  func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool { show(); return true }
+}
+if CommandLine.arguments.contains("--test-multiple-shelves") {
+ let app = NSApplication.shared
+ app.setActivationPolicy(.accessory)
+ let owner = AppDelegate()
+ let screen = NSScreen.main!
+ let pointer = NSPoint(x:screen.visibleFrame.midX,y:screen.visibleFrame.midY)
+ owner.openAdditionalShelf(at:pointer,on:screen)
+ owner.openAdditionalShelf(at:pointer,on:screen)
+ precondition(owner.additionalShelves.count == 2)
+ let first = owner.additionalShelves[0]
+ let second = owner.additionalShelves[1]
+ precondition(first.window !== second.window && first.window.isVisible && second.window.isVisible)
+ first.shelfView?.urls = [URL(fileURLWithPath:"/tmp/example")]
+ precondition(second.shelfView?.urls.isEmpty == true)
+ first.hideShelf()
+ precondition(owner.additionalShelves.count == 1 && owner.additionalShelves[0] === second)
+ precondition(!first.window.isVisible && second.window.isVisible)
+ second.hideShelf()
+ precondition(owner.additionalShelves.isEmpty)
+ print("PASS: independent shelves open together and close individually")
+ exit(0)
 }
 if CommandLine.arguments.contains("--test-shake") {
  var detector = DragShakeDetector()
@@ -1627,6 +1779,17 @@ if CommandLine.arguments.contains("--test-shake") {
  for (i,x) in [0,40,0,40,0,40].enumerated() { assert(!detector.sample(x:CGFloat(x),time:Double(i)*0.1,dragging:false)) }
  detector.reset()
  for (i,x) in [0,40,0,40,0,40].enumerated() { assert(!detector.sample(x:CGFloat(x),time:Double(i),dragging:true)) }
+ detector.reset()
+ let slowMoves = [0,15,30,15,0,15,30,15,0,15,30]
+ for (i,x) in slowMoves.enumerated() {
+  precondition(!detector.sample(x:CGFloat(x),time:Double(i)*0.15,dragging:true))
+ }
+ detector.reset()
+ let quickShortShake = [0,18,0,18,0]
+ let results = quickShortShake.enumerated().map { i,x in
+  detector.sample(x:CGFloat(x),time:Double(i)*0.08,dragging:true)
+ }
+ precondition(results == [false,false,false,false,true])
  print("PASS: drag shake triggers; straight drag, ordinary movement and slow reversals do not")
  exit(0)
 }

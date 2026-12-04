@@ -13,6 +13,7 @@ swiftc -O \
   -framework PDFKit \
   -framework Quartz \
   -framework Carbon \
+  -framework ServiceManagement \
   -o "$APP/Contents/MacOS/Qingfang" \
   dropyy.swift
 
